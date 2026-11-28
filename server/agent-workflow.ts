@@ -1,12 +1,15 @@
 import { inngest } from './inngest';
 import {
   getAgentState,
+  getProposal,
   getRun,
   isGoalSatisfied,
+  proposeAction,
   recordDecision,
   recordToolAction,
   setIteration,
   setRun,
+  staleProposal,
 } from './agent-data';
 import { chooseAction, writeReport } from './agent-brain';
 import { randomUUID } from 'node:crypto';
@@ -131,11 +134,55 @@ export const incidentAgent = inngest.createFunction(
       const policy = ACTION_TO_POLICY_MAP[decision.action];
 
       if (policy === 'approval') {
-        await step.run(`approval-unavailable-${cycle}`, () =>
-          setRun(runId, 'escalated', 'Approval is not built yet'),
+        const input = { expectedVersion: state.world.version };
+        const proposalId = await step.run(`propose-action-${cycle}`, async () => {
+          const proposal = await proposeAction(
+            environmentId,
+            runId,
+            actionId,
+            decision.action,
+            input,
+          );
+
+          return proposal.id;
+        });
+
+        let proposal = await step.run(`read-human-${cycle}`, async () => getProposal(proposalId));
+
+        let check = 0;
+        while (proposal.status === 'pending') {
+          check++;
+
+          await step.waitForEvent(`wait-for-human-${cycle}`, {
+            event: 'agent/approval.decided',
+            if: `async.data.proposalId == "${proposalId}"`,
+            timeout: '10s',
+          });
+
+          proposal = await step.run(`reconcile-human-${cycle}-${check}`, async () =>
+            getProposal(proposalId),
+          );
+        }
+
+        if (proposal.status !== 'approved') {
+          await step.run(`stop-after-human-${cycle}`, () =>
+            setRun(runId, 'escalated', 'Action rejected by human approver'),
+          );
+
+          return;
+        }
+
+        // IDEA-1: probably we could check if the world state has changed since the proposal was made, and if so, clear the stale proposal
+        const fresh = await step.run(`recheck-approved-state-${cycle}`, () =>
+          getAgentState(environmentId, runId),
         );
 
-        return;
+        if (fresh.world.version !== input.expectedVersion) {
+          // IDEA-1: do it on every state change, not just after human approval
+          await step.run(`invalidate-approval-${cycle}`, () => staleProposal(proposalId));
+
+          continue;
+        }
       }
 
       const result = await step.run(`execute-action-${cycle}`, () =>

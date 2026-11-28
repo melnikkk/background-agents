@@ -103,12 +103,66 @@ export const incidentAgent = inngest.createFunction(
         recordDecision(environmentId, runId, cycle, decision.action, decision.reason),
       );
 
-      if (['wait', 'complete'].includes(decision.action) && run.goalCondition) {
-        await step.run(`wait-unavailable-${cycle}`, () =>
-          setRun(runId, 'escalated', 'Event wait is not built yet'),
-        );
+      if (['wait', 'complete', 'request_help'].includes(decision.action) && run.goalCondition) {
+        if (decision.action === 'complete') {
+          await step.run(`reject-completion-${cycle}`, () => {
+            logAgentActivity(
+              environmentId,
+              runId,
+              'human',
+              'Completion rejected due to unsatisfied goal condition',
+            );
+          });
+        }
 
-        return;
+        if (decision.action === 'request_help') {
+          await step.run(`defer-help-${cycle}`, () =>
+            logAgentActivity(
+              environmentId,
+              runId,
+              'human',
+              'Help request deferred due to unsatisfied goal condition',
+              { question: decision.detail },
+            ),
+          );
+        }
+
+        await step.run(`wait-status-${cycle}`, () => {
+          return setRun(
+            runId,
+            'waiting',
+            decision.action === 'request_help'
+              ? 'Help is not created yet'
+              : decision.action === 'wait'
+                ? decision.reason
+                : 'Recovery is not added yet',
+          );
+        });
+
+        let check = 0;
+        while (true) {
+          const latest = await step.run(`read-event-sequence-${cycle}-${check}`, () =>
+            getRun(runId),
+          );
+
+          if (TERMINAL_STATUSES.includes(latest.status)) {
+            return;
+          }
+
+          if (latest.eventSequence > state.eventSequence) {
+            break;
+          }
+
+          check++;
+
+          await step.waitForEvent(`wait-for-service-${cycle}-${check}`, {
+            event: 'incident/updated',
+            if: `async.data.runId === "${runId}"`,
+            timeout: '10s',
+          });
+        }
+
+        continue;
       }
 
       if (decision.action === 'complete') {

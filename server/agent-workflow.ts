@@ -12,7 +12,6 @@ import {
   staleProposal,
 } from './agent-data';
 import { chooseAction, writeReport } from './agent-brain';
-import { randomUUID } from 'node:crypto';
 import { checkoutServiceUrl } from './observe';
 import { ActionName } from '../shared/types';
 import { logAgentActivity } from './agent-log';
@@ -68,7 +67,26 @@ async function executeAction(
 const TERMINAL_STATUSES = ['completed', 'failed', 'escalated', 'cancelled', 'superseded'];
 
 export const incidentAgent = inngest.createFunction(
-  { id: 'incident-agent', name: 'Checkout incident agent', triggers: { event: 'incident/opened' } },
+  {
+    id: 'incident-agent',
+    name: 'Checkout incident agent',
+    triggers: { event: 'incident/opened' },
+    cancelOn: [
+      {
+        event: 'agent/run.cancelled',
+        match: 'data.runId',
+      },
+    ],
+    retries: 2,
+    concurrency: { limit: 1, key: 'event.data.environmentId' },
+    onFailure: async ({ event, error }) => {
+      const original = event.data.event as { data?: { runId?: string } };
+
+      if (original?.data?.runId) {
+        await setRun(original.data.runId, 'failed', `Agent error: ${String(error)}`);
+      }
+    },
+  },
   async ({ event, step }) => {
     const { environmentId, runId, instanceId } = event.data;
 
@@ -106,7 +124,7 @@ export const incidentAgent = inngest.createFunction(
         recordDecision(environmentId, runId, cycle, decision.action, decision.reason),
       );
 
-      if (['wait', 'complete', 'request_help'].includes(decision.action) && run.goalCondition) {
+      if (['wait', 'complete'].includes(decision.action) && run.goalCondition) {
         if (decision.action === 'complete') {
           await step.run(`reject-completion-${cycle}`, () => {
             logAgentActivity(
@@ -118,27 +136,11 @@ export const incidentAgent = inngest.createFunction(
           });
         }
 
-        if (decision.action === 'request_help') {
-          await step.run(`defer-help-${cycle}`, () =>
-            logAgentActivity(
-              environmentId,
-              runId,
-              'human',
-              'Help request deferred due to unsatisfied goal condition',
-              { question: decision.detail },
-            ),
-          );
-        }
-
         await step.run(`wait-status-${cycle}`, () => {
           return setRun(
             runId,
             'waiting',
-            decision.action === 'request_help'
-              ? 'Help is not created yet'
-              : decision.action === 'wait'
-                ? decision.reason
-                : 'Recovery is not added yet',
+            decision.action === 'wait' ? decision.reason : 'Recovery is not added yet',
           );
         });
 
@@ -176,19 +178,15 @@ export const incidentAgent = inngest.createFunction(
         return { report };
       }
 
-      if (decision.action === 'request_help') {
-        await step.run(`help-unavailable-${cycle}`, () =>
-          setRun(runId, 'escalated', 'Human help is not created yet'),
-        );
-
-        return;
-      }
-
-      const actionId = await step.run(`action-id-${cycle}`, () => `${runId}:${randomUUID()}`);
+      const actionId = `${runId}:${cycle}:${decision.action}`;
       const policy = ACTION_TO_POLICY_MAP[decision.action];
 
-      if (policy === 'approval') {
-        const input = { expectedVersion: state.world.version };
+      if (policy === 'approval' || policy === 'help') {
+        const input =
+          policy === 'help'
+            ? { question: decision.detail }
+            : { expectedVersion: state.world.version };
+
         const proposalId = await step.run(`propose-action-${cycle}`, async () => {
           const proposal = await proposeAction(
             environmentId,
@@ -224,6 +222,10 @@ export const incidentAgent = inngest.createFunction(
           );
 
           return;
+        }
+
+        if (policy === 'help') {
+          continue;
         }
 
         // IDEA-1: probably we could check if the world state has changed since the proposal was made, and if so, clear the stale proposal
